@@ -3,6 +3,7 @@
  * Uses DOMPurify to sanitize user-generated content
  */
 import DOMPurify from 'dompurify';
+import { normalizeTrackMediaItem, normalizeTrackMediaItems } from './mediaItem.js';
 
 const HTTPS_UPGRADE_HOSTS = [
   'googleusercontent.com',
@@ -172,12 +173,12 @@ export function sanitizeTrack(track) {
 
   const normalizedTrack = sanitizeMediaItem(track);
   
-  return {
+  return normalizeTrackMediaItem({
     ...normalizedTrack,
     title: sanitizeHTML(normalizedTrack.title),
     artist: sanitizeHTML(normalizedTrack.artist),
     description: normalizedTrack.description ? sanitizeHTML(normalizedTrack.description) : normalizedTrack.description,
-  };
+  });
 }
 
 /**
@@ -190,7 +191,7 @@ export function sanitizeTracks(tracks) {
     return [];
   }
   
-  return tracks.map(sanitizeTrack);
+  return normalizeTrackMediaItems(tracks.map(sanitizeTrack));
 }
 
 /**

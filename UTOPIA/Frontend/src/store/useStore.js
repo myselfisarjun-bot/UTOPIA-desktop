@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { v4 as uuidv4 } from 'uuid';
 import { getYouTubePlaylist, isExpectedConnectivityError, searchPlaylists, searchVideos } from '../utils/api.js';
+import { normalizeTrackMediaItem, normalizeTrackMediaItems } from '../utils/mediaItem.js';
 
 /**
  * Creates a hybrid storage adapter that:
@@ -89,13 +90,32 @@ const extractYouTubePlaylistId = (value) => {
     }
 };
 
-const toImportedPlaylistTrack = (video) => ({
+const toImportedPlaylistTrack = (video) => normalizeTrackMediaItem({
     id: video.id,
     title: video.title || 'Unknown',
     artist: video.artist || video.channelTitle || 'Unknown',
     duration: video.duration || 0,
     thumbnail: video.thumbnail || '',
     thumbnailHigh: video.thumbnailHigh || video.thumbnail || '',
+});
+
+const normalizePlaylistMediaItems = (playlists = []) => (
+    Array.isArray(playlists)
+        ? playlists.map((playlist) => ({
+            ...playlist,
+            songs: normalizeTrackMediaItems(playlist?.songs || []),
+            songIds: Array.isArray(playlist?.songIds) ? playlist.songIds : [],
+        }))
+        : []
+);
+
+const normalizePersistedPlaybackState = (state = {}) => ({
+    ...state,
+    favorites: normalizeTrackMediaItems(state.favorites || []),
+    dislikedTracks: normalizeTrackMediaItems(state.dislikedTracks || []),
+    recentlyPlayed: normalizeTrackMediaItems(state.recentlyPlayed || []),
+    localTracks: normalizeTrackMediaItems(state.localTracks || []),
+    playlists: normalizePlaylistMediaItems(state.playlists || []),
 });
 
 const normalizePlaylistTitle = (title) => (
@@ -372,27 +392,28 @@ const useStore = create(
             setCurrentTrack: (track) => {
                 // Find if track is in queue, if not add it(?). 
                 // Simple setter for now, typically handled by playTrack
+                const mediaTrack = normalizeTrackMediaItem(track);
                 const { queue, currentIndex } = get();
-                const index = track ? findTrackOccurrenceIndex(queue, track, currentIndex) : -1;
+                const index = mediaTrack ? findTrackOccurrenceIndex(queue, mediaTrack, currentIndex) : -1;
                 set((state) => ({
-                    currentTrack: track,
+                    currentTrack: mediaTrack,
                     progress: 0,
-                    ...(track ? { playbackVersion: nextPlaybackVersion(state) } : {}),
+                    ...(mediaTrack ? { playbackVersion: nextPlaybackVersion(state) } : {}),
                     ...(index !== -1 ? { currentIndex: index } : {})
                 }));
                 // Update History
-                if (track) {
+                if (mediaTrack) {
                     emitRecommendationSignal('register-current-track', ({ registerTrack }) => {
-                        registerTrack(track);
+                        registerTrack(mediaTrack);
                     });
 
                     const { recentlyPlayed } = get();
-                    const newHistory = [track, ...recentlyPlayed.filter(t => t.id !== track.id)].slice(0, 50);
+                    const newHistory = [mediaTrack, ...recentlyPlayed.filter(t => t.id !== mediaTrack.id)].slice(0, 50);
                     set({ recentlyPlayed: newHistory });
 
                     const controller = get().playbackController;
                     if (controller?.playTrack) {
-                        controller.playTrack(track);
+                        controller.playTrack(mediaTrack);
                     }
                 }
             },
@@ -435,19 +456,22 @@ const useStore = create(
             },
 
             playTrack: (track) => {
+                const mediaTrack = normalizeTrackMediaItem(track);
+                if (!mediaTrack) return;
+
                 // Plays a track and sets it as current. 
                 // If track is from a list, the UI should have already updated the queue via setQueue
                 // This function assumes the queue is already set or we just play this one song.
                 emitRecommendationSignal('register-played-track', ({ registerTrack }) => {
-                    registerTrack(track);
+                    registerTrack(mediaTrack);
                 });
 
                 const { queue, currentIndex } = get();
-                const index = findTrackOccurrenceIndex(queue, track, currentIndex);
+                const index = findTrackOccurrenceIndex(queue, mediaTrack, currentIndex);
 
                 if (index !== -1) {
                     set((state) => ({
-                        currentTrack: track,
+                        currentTrack: mediaTrack,
                         currentIndex: index,
                         isPlaying: true,
                         progress: 0,
@@ -457,24 +481,24 @@ const useStore = create(
                     // If not in queue, clear queue and play only this (or add to queue?)
                     // Simplest 'Play' behavior:
                     set((state) => ({
-                        queue: [track],
+                        queue: [mediaTrack],
                         currentIndex: 0,
-                        currentTrack: track,
+                        currentTrack: mediaTrack,
                         isPlaying: true,
                         progress: 0,
-                        originalQueue: [track],
+                        originalQueue: [mediaTrack],
                         playbackVersion: nextPlaybackVersion(state),
                     }));
                 }
 
                 // Add to history
                 const { recentlyPlayed } = get();
-                const newHistory = [track, ...recentlyPlayed.filter(t => t.id !== track.id)].slice(0, 50);
+                const newHistory = [mediaTrack, ...recentlyPlayed.filter(t => t.id !== mediaTrack.id)].slice(0, 50);
                 set({ recentlyPlayed: newHistory });
 
                 const controller = get().playbackController;
                 if (controller?.playTrack) {
-                    controller.playTrack(track);
+                    controller.playTrack(mediaTrack);
                 }
             },
 
@@ -573,7 +597,7 @@ const useStore = create(
             },
 
             setQueue: (tracks, startIndex = 0) => {
-                const safeTracks = Array.isArray(tracks) ? tracks : [];
+                const safeTracks = normalizeTrackMediaItems(Array.isArray(tracks) ? tracks : []);
                 const numericIndex = Number.isFinite(startIndex) ? startIndex : 0;
                 const boundedIndex = safeTracks.length > 0
                     ? Math.max(0, Math.min(safeTracks.length - 1, numericIndex))
@@ -586,9 +610,12 @@ const useStore = create(
             },
 
             addToQueue: (track) => {
+                const mediaTrack = normalizeTrackMediaItem(track);
+                if (!mediaTrack) return;
+
                 const { queue, originalQueue, currentTrack, currentIndex } = get();
-                const updatedQueue = [...queue, track];
-                const updatedOriginal = [...originalQueue, track];
+                const updatedQueue = [...queue, mediaTrack];
+                const updatedOriginal = [...originalQueue, mediaTrack];
                 const activeQueueIndex = findTrackOccurrenceIndex(updatedQueue, currentTrack, currentIndex);
                 set({
                     queue: updatedQueue,
@@ -596,20 +623,23 @@ const useStore = create(
                     ...(activeQueueIndex >= 0 ? { currentIndex: activeQueueIndex } : {})
                 });
                 emitRecommendationSignal('queue-add', ({ registerTrack, recordQueueAdd }) => {
-                    registerTrack(track);
-                    recordQueueAdd(track.id);
+                    registerTrack(mediaTrack);
+                    recordQueueAdd(mediaTrack.id);
                 });
-                get().showToast(`Added to queue: ${track.title}`, 'success');
+                get().showToast(`Added to queue: ${mediaTrack.title}`, 'success');
             },
 
             playTrackNext: (track) => {
+                const mediaTrack = normalizeTrackMediaItem(track);
+                if (!mediaTrack) return;
+
                 const { queue, currentIndex, originalQueue, currentTrack } = get();
                 const newQueue = [...queue];
                 const activeQueueIndex = findTrackOccurrenceIndex(queue, currentTrack, currentIndex);
                 const effectiveCurrentIndex = activeQueueIndex >= 0 ? activeQueueIndex : currentIndex;
 
                 const insertIndex = Math.max(0, Math.min(newQueue.length, effectiveCurrentIndex + 1));
-                newQueue.splice(insertIndex, 0, track);
+                newQueue.splice(insertIndex, 0, mediaTrack);
 
                 const newOriginalQueue = (originalQueue.length > 0 ? originalQueue : queue).slice();
                 const currentOccurrenceRank = getTrackOccurrenceRank(queue, currentTrack, effectiveCurrentIndex);
@@ -621,17 +651,17 @@ const useStore = create(
                 const originalInsertIndex = originalCurrentIndex >= 0
                     ? originalCurrentIndex + 1
                     : Math.max(0, Math.min(newOriginalQueue.length, insertIndex));
-                newOriginalQueue.splice(originalInsertIndex, 0, track);
+                newOriginalQueue.splice(originalInsertIndex, 0, mediaTrack);
 
                 set({
                     queue: newQueue,
                     originalQueue: newOriginalQueue
                 });
                 emitRecommendationSignal('play-next-add', ({ registerTrack, recordQueueAdd }) => {
-                    registerTrack(track);
-                    recordQueueAdd(track.id);
+                    registerTrack(mediaTrack);
+                    recordQueueAdd(mediaTrack.id);
                 });
-                get().showToast(`Will play next: ${track.title}`, 'success');
+                get().showToast(`Will play next: ${mediaTrack.title}`, 'success');
             },
 
             removeFromQueue: (index) => {
@@ -736,7 +766,7 @@ const useStore = create(
                     const newTrackIds = result.ids.filter(id => !existingIds.has(id)).slice(0, 5);
 
                     // Map IDs to full track objects
-                    const newTracks = newTrackIds.map(id => {
+                    const newTracks = normalizeTrackMediaItems(newTrackIds.map(id => {
                         const profile = songProfiles.get(id) || explorationPool.get(id)?.profile;
                         if (!profile) return null;
                         return {
@@ -749,7 +779,7 @@ const useStore = create(
                             channelTitle: profile.artist,
                             sourceType: profile.sourceType
                         };
-                    }).filter(Boolean);
+                    }).filter(Boolean));
 
                     if (newTracks.length > 0) {
                         set({ autoplayQueue: [...autoplayQueue, ...newTracks] });
@@ -763,20 +793,23 @@ const useStore = create(
 
             // Library management
             toggleFavorite: (track) => {
+                const mediaTrack = normalizeTrackMediaItem(track);
+                if (!mediaTrack) return;
+
                 const { favorites } = get();
-                const exists = favorites.find(t => t.id === track.id);
+                const exists = favorites.find(t => t.id === mediaTrack.id);
 
                 if (exists) {
-                    set({ favorites: favorites.filter(t => t.id !== track.id) });
+                    set({ favorites: favorites.filter(t => t.id !== mediaTrack.id) });
                     emitRecommendationSignal('favorite-remove', ({ clearExplicitLike }) => {
-                        clearExplicitLike(track.id);
+                        clearExplicitLike(mediaTrack.id);
                     });
                     get().showToast('Removed from favorites', 'info');
                 } else {
-                    set({ favorites: [track, ...favorites] });
+                    set({ favorites: [mediaTrack, ...favorites] });
                     emitRecommendationSignal('favorite-add', ({ registerTrack, recordExplicitLike }) => {
-                        registerTrack(track);
-                        recordExplicitLike(track.id);
+                        registerTrack(mediaTrack);
+                        recordExplicitLike(mediaTrack.id);
                     });
                     get().showToast('Added to favorites', 'success');
                 }
@@ -806,6 +839,9 @@ const useStore = create(
             },
 
             addTrackToPlaylist: (track, playlistId) => {
+                const mediaTrack = normalizeTrackMediaItem(track);
+                if (!mediaTrack) return;
+
                 const { playlists } = get();
                 let didAddTrack = false;
                 const updatedPlaylists = playlists.map(p => {
@@ -816,20 +852,26 @@ const useStore = create(
                         const existingSongIds = p.songIds || [];
 
                         // Only add if not already present in either array
-                        if (!songs.some(s => s.id === track.id) && !existingSongIds.includes(track.id)) {
-                            const trackData = {
-                                id: track.id,
-                                title: track.title || 'Unknown',
-                                artist: track.artist || 'Unknown',
-                                duration: track.duration || 0,
-                                thumbnail: track.thumbnail || '',
-                                thumbnailHigh: track.thumbnailHigh || track.thumbnail || '',
-                            };
+                        if (!songs.some(s => s.id === mediaTrack.id) && !existingSongIds.includes(mediaTrack.id)) {
+                            const trackData = normalizeTrackMediaItem({
+                                id: mediaTrack.id,
+                                title: mediaTrack.title || 'Unknown',
+                                artist: mediaTrack.artist || 'Unknown',
+                                duration: mediaTrack.duration || 0,
+                                thumbnail: mediaTrack.thumbnail || '',
+                                thumbnailHigh: mediaTrack.thumbnailHigh || mediaTrack.thumbnail || '',
+                                isLocal: mediaTrack.isLocal,
+                                url: mediaTrack.url,
+                                localSessionId: mediaTrack.localSessionId,
+                                fileName: mediaTrack.fileName,
+                                source: mediaTrack.source,
+                                playback: mediaTrack.playback,
+                            });
                             didAddTrack = true;
                             return {
                                 ...p,
                                 songs: [...songs, trackData],
-                                songIds: [...existingSongIds, track.id],
+                                songIds: [...existingSongIds, mediaTrack.id],
                             };
                         }
                     }
@@ -838,11 +880,11 @@ const useStore = create(
                 set({ playlists: updatedPlaylists });
                 if (didAddTrack) {
                     emitRecommendationSignal('playlist-add', ({ registerTrack, recordPlaylistAdd }) => {
-                        registerTrack(track);
-                        recordPlaylistAdd(track.id, playlistId);
+                        registerTrack(mediaTrack);
+                        recordPlaylistAdd(mediaTrack.id, playlistId);
                     });
                 }
-                get().showToast(`Added ${track.title} to playlist`, 'success');
+                get().showToast(`Added ${mediaTrack.title} to playlist`, 'success');
             },
 
             removeTrackFromPlaylist: (trackId, playlistId) => {
@@ -1020,12 +1062,12 @@ const useStore = create(
             })),
 
             // Data setters
-            setLocalTracks: (tracks) => set({ localTracks: tracks }),
-            setSearchResults: (results) => set({ searchResults: results }),
+            setLocalTracks: (tracks) => set({ localTracks: normalizeTrackMediaItems(tracks || []) }),
+            setSearchResults: (results) => set({ searchResults: normalizeTrackMediaItems(results || []) }),
             setSearchResultPlaylists: (playlists) => set({ searchResultPlaylists: playlists }),
             setSearchError: (error) => set({ searchError: error || '' }),
-            setRecommendations: (recs) => set({ recommendations: recs }),
-            setPlaylists: (playlists) => set({ playlists: playlists }),
+            setRecommendations: (recs) => set({ recommendations: normalizeTrackMediaItems(recs || []) }),
+            setPlaylists: (playlists) => set({ playlists: normalizePlaylistMediaItems(playlists || []) }),
 
             // --- Recommendation Signals ---
             recordPlayStart: async (songId, duration) => {
@@ -1169,7 +1211,7 @@ const useStore = create(
                         : '';
 
                     set({
-                        searchResults: videos || [],
+                        searchResults: normalizeTrackMediaItems(videos || []),
                         searchResultPlaylists: playlists || [],
                         isSearching: false,
                         searchError: searchFailureMessage
@@ -1200,7 +1242,8 @@ const useStore = create(
             addLocalTracks: (newTracks) => {
                 const { localTracks } = get();
                 const existingIds = new Set(localTracks.map(t => t.id));
-                const uniqueNewTracks = newTracks.filter(t => !existingIds.has(t.id));
+                const normalizedTracks = normalizeTrackMediaItems(newTracks || []);
+                const uniqueNewTracks = normalizedTracks.filter(t => !existingIds.has(t.id));
                 if (uniqueNewTracks.length > 0) {
                     set({ localTracks: [...localTracks, ...uniqueNewTracks] });
                 }
@@ -1267,18 +1310,20 @@ const useStore = create(
         {
             name: 'utopia-storage', // unique name
             storage: createJSONStorage(createHybridStorage),
+            version: 2,
+            migrate: (persistedState) => normalizePersistedPlaybackState(persistedState || {}),
             partialize: (state) => ({
                 // Only persist these fields
                 volume: state.volume,
                 isMuted: state.isMuted,
                 isShuffling: state.isShuffling,
                 repeatMode: state.repeatMode,
-                favorites: state.favorites,
+                favorites: normalizeTrackMediaItems(state.favorites || []),
                 favoritePlaylists: state.favoritePlaylists,
-                dislikedTracks: state.dislikedTracks,
-                recentlyPlayed: state.recentlyPlayed,
-                localTracks: state.localTracks,
-                playlists: state.playlists,
+                dislikedTracks: normalizeTrackMediaItems(state.dislikedTracks || []),
+                recentlyPlayed: normalizeTrackMediaItems(state.recentlyPlayed || []),
+                localTracks: normalizeTrackMediaItems(state.localTracks || []),
+                playlists: normalizePlaylistMediaItems(state.playlists || []),
                 searchHistory: state.searchHistory,
                 settings: state.settings,
                 userProfile: state.userProfile,
