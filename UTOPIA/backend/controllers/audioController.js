@@ -4,7 +4,13 @@ import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { validateVideoUrl, validateQuality } from '../utils/validation.js';
 import { getToolPaths, getCookiePath, getCookieArgs, getYtDlpJsRuntimeArgs, getYtDlpRemoteComponentsArgs, getYtDlpExtractorArgs } from '../utils/tools.js';
-import { resolveStreamUrl, resolveSeekableStreamUrl, extractVideoId, evictFromCache } from '../utils/streamUrlCache.js';
+import {
+    resolveStreamResource,
+    prewarmStreamResource,
+    extractVideoId,
+    evictStreamResource,
+    mapResolverError,
+} from '../utils/streamUrlCache.js';
 // Cookies removed - not needed for standard content
 import logger from '../utils/logger.js';
 import { recordPlaybackLatency, recordError, startOperation, endOperation } from '../utils/performanceMetrics.js';
@@ -111,30 +117,8 @@ const getHeader = (headers, name) => {
     return headers[name] || headers[name.toLowerCase()] || headers[name.toUpperCase()];
 };
 
-const isStreamResolutionTimeout = (error) => (
-    error?.cause?.code === 'YTDLP_RESOLVE_TIMEOUT' ||
-    /timed out while resolving stream URL/i.test(error?.cause?.message || '')
-);
-
 export const buildStreamPathFailureResponse = (error) => {
-    if (error?.code !== 'STREAM_URL_RESOLUTION_FAILED') return null;
-
-    const retryable = isStreamResolutionTimeout(error);
-    if (retryable) {
-        return {
-            status: 504,
-            error: 'Stream URL resolution timed out',
-            details: error?.cause?.message || error.message,
-            retryable: true,
-        };
-    }
-
-    return {
-        status: 502,
-        error: 'Stream URL resolution failed',
-        details: error?.cause?.message || error.message,
-        retryable: false,
-    };
+    return mapResolverError(error);
 };
 
 export const shouldUseLegacyFallbackAfterStreamPathFailure = (error) => (
@@ -272,7 +256,7 @@ export const scheduleSeekablePrewarm = ({
     quality,
     signal,
     delayMs = getSeekablePrewarmDelayMs(),
-    resolveSeekableStreamUrlImpl = resolveSeekableStreamUrl,
+    resolveSeekableStreamUrlImpl = null,
     loggerImpl = logger,
 } = {}) => {
     if (!videoId) return Promise.resolve(null);
@@ -282,7 +266,10 @@ export const scheduleSeekablePrewarm = ({
         .then(() => waitForPrewarmDelay(delayMs, signal))
         .then((shouldContinue) => {
             if (!shouldContinue || signal?.aborted) return null;
-            return resolveSeekableStreamUrlImpl(videoId, quality, { signal, priority: 'low' });
+            if (resolveSeekableStreamUrlImpl) {
+                return resolveSeekableStreamUrlImpl(videoId, quality, { signal, priority: 'low' });
+            }
+            return prewarmStreamResource({ videoId, quality, variant: 'seekable', signal, priority: 'low' });
         })
         .catch((error) => {
             if (error?.name === 'AbortError') return null;
@@ -399,7 +386,7 @@ const streamSeekableDirectFfmpeg = ({
         stderrOutput += msg;
         if (msg.includes('403') || msg.includes('Server returned')) {
             logger.warn(`[${requestId}] Seekable direct FFmpeg auth failure, evicting cache`);
-            evictFromCache(videoId, quality, 'seekable');
+            evictStreamResource({ videoId, quality, variant: 'seekable' });
         }
     });
 
@@ -539,17 +526,22 @@ export const streamAudio = async (req, res) => {
 
         // Seek transcodes use a seekable MP4/M4A URL; normal playback keeps the browser-native default.
         const forceRefresh = shouldForceStreamUrlRefresh(req.query);
-        const result = seekSeconds > 0
-            ? await resolveSeekableStreamUrl(videoId, quality, { signal: clientAbortSignal, priority: 'high', forceRefresh })
-            : await resolveStreamUrl(videoId, quality, { signal: clientAbortSignal, priority: 'high', forceRefresh });
+        const cacheVariant = seekSeconds > 0 ? 'seekable' : 'default';
+        const result = await resolveStreamResource({
+            videoId,
+            quality,
+            variant: cacheVariant,
+            signal: clientAbortSignal,
+            priority: 'high',
+            forceRefresh,
+        });
 
         // NOTE: yt-dlp now uses --get-url which returns valid direct URLs.
         // No need to fall back to legacy pipe path - use the URL directly like other engines.
 
         streamUrl = result.url;
         urlCached = result.cached;
-        resolveTime = result.resolveTime;
-        const cacheVariant = seekSeconds > 0 ? 'seekable' : 'default';
+        resolveTime = result.resolveTimeMs;
 
         // Validate the stream URL before passing to ffmpeg
         if (!streamUrl || typeof streamUrl !== 'string' || !streamUrl.startsWith('http')) {
@@ -564,33 +556,6 @@ export const streamAudio = async (req, res) => {
             });
         }
 
-        // REMOVED: Unreliable Content-Length estimation causing browser aborts
-
-
-        /* // Temporarily disabled cache verification
-        if (urlCached) {
-            try {
-                const checkResponse = await fetch(streamUrl, {
-                    method: 'GET',
-                    headers: { 'Range': 'bytes=0-1' }
-                });
-
-                if (checkResponse.status === 403) {
-                    logger.warn(`[${requestId}] Cached URL returned 403 (IP Mismatch?). Evicting and re-resolving...`);
-                    evictFromCache(videoId, quality);
-                    const retryStart = Date.now();
-                    const freshResult = await resolveStreamUrl(videoId, quality, { signal: clientAbortSignal, priority: 'high' });
-                    streamUrl = freshResult.url;
-                    urlCached = false;
-                    resolveTime = Date.now() - retryStart;
-                    logger.info(`[${requestId}] Re-resolution successful in ${resolveTime}ms`);
-                }
-            } catch (verifyError) {
-                logger.warn(`[${requestId}] Cache verification failed (proceeding anyway): ${verifyError.message}`);
-            }
-        }
-        */
-
         if (PERF_LOG) {
             logger.info(`[PERF][${requestId}] URL_RESOLVED resolve_ms=${Date.now() - resolveStart} cached=${urlCached}`);
         }
@@ -599,7 +564,10 @@ export const streamAudio = async (req, res) => {
         logger.info(`[${requestId}] Stream URL resolved`, {
             cached: urlCached,
             resolveTime: resolveTime || 'cached',
-            streamUrlPrefix: streamUrl.substring(0, 50) + '...'
+            engine: result.engine,
+            variant: result.variant,
+            expiresAt: result.expiresAt,
+            hasStreamUrl: Boolean(streamUrl)
         });
 
         // === SMART PASSTHROUGH ===
@@ -753,7 +721,7 @@ export const streamAudio = async (req, res) => {
             if (axiosStream.status === 401 || axiosStream.status === 403) {
                 logger.warn(`[${requestId}] Stream URL returned ${axiosStream.status}, evicting cache`);
                 axiosStream.data?.destroy?.();
-                evictFromCache(videoId, quality, cacheVariant);
+                evictStreamResource({ videoId, quality, variant: cacheVariant });
                 if (abandonIfClientDisconnected(req, res, requestId, 'legacy fallback after direct stream auth failure')) {
                     return;
                 }
@@ -761,7 +729,7 @@ export const streamAudio = async (req, res) => {
             }
         } catch (axErr) {
             logger.warn(`[${requestId}] Axios stream failed: ${axErr.message}, falling back to yt-dlp`);
-            evictFromCache(videoId, quality, cacheVariant);
+            evictStreamResource({ videoId, quality, variant: cacheVariant });
             if (abandonIfClientDisconnected(req, res, requestId, 'legacy fallback after axios stream failure')) {
                 return;
             }
@@ -832,7 +800,7 @@ export const streamAudio = async (req, res) => {
             const msg = data.toString();
             if (msg.includes('403') || msg.includes('Server returned')) {
                 logger.warn(`[${requestId}] Direct FFmpeg auth failure, evicting cache`);
-                evictFromCache(videoId, quality, cacheVariant);
+                evictStreamResource({ videoId, quality, variant: cacheVariant });
             }
         });
 

@@ -3,7 +3,7 @@
  * These routes allow the frontend to pre-resolve stream URLs for reduced playback latency
  */
 import express from 'express';
-import { prewarmUrl, getCacheStats } from '../utils/streamUrlCache.js';
+import { prewarmStreamResource, getResolverDiagnostics } from '../utils/streamUrlCache.js';
 import logger from '../utils/logger.js';
 import { validateQuality, validateVideoId } from '../utils/validation.js';
 
@@ -16,7 +16,15 @@ const devErrorDetails = (error) => (
 export const prewarmVideoForQuality = async (
     videoId,
     quality,
-    { prewarmUrlImpl = prewarmUrl, now = Date.now } = {}
+    {
+        prewarmUrlImpl = (requestedVideoId, requestedQuality) => prewarmStreamResource({
+            videoId: requestedVideoId,
+            quality: requestedQuality,
+            variant: 'default',
+            priority: 'low',
+        }),
+        now = Date.now,
+    } = {}
 ) => {
     const start = now();
     await prewarmUrlImpl(videoId, quality);
@@ -48,7 +56,7 @@ router.post('/', async (req, res) => {
 
     try {
         const startTime = Date.now();
-        await prewarmUrl(videoId, quality);
+        await prewarmStreamResource({ videoId, quality, variant: 'default', priority: 'low' });
         const duration = Date.now() - startTime;
 
         logger.info(`Prewarmed URL for ${videoId}:${quality} in ${duration}ms`);
@@ -133,12 +141,14 @@ router.post('/batch', async (req, res) => {
  * GET /api/prewarm/stats
  * Get cache statistics
  */
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
     try {
-        const stats = getCacheStats();
+        const diagnostics = await getResolverDiagnostics();
         res.json({
             success: true,
-            ...stats,
+            ...diagnostics.cache,
+            resolverProvider: diagnostics.provider,
+            variants: diagnostics.variants,
             timestamp: new Date().toISOString()
         });
     } catch (error) {

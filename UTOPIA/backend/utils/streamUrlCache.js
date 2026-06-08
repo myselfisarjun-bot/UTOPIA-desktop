@@ -23,6 +23,10 @@ import path from 'path';
 const DEFAULT_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const DEFAULT_ANDROID_UA = 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip';
 const STREAM_URL_EXPIRY_SAFETY_MARGIN_MS = 5 * 60 * 1000;
+export const STREAM_RESOURCE_VARIANTS = Object.freeze({
+    DEFAULT: 'default',
+    SEEKABLE: 'seekable',
+});
 
 const CLIENT_OVERRIDES = {
     ANDROID: {
@@ -92,12 +96,18 @@ export const getEmbeddedStreamUrlExpiryMs = (url) => {
     }
 };
 
-export const isFreshCacheEntry = (entry, now = Date.now()) => {
-    const expiry = Number(entry?.expiry);
+export const getEffectiveCacheEntryExpiryMs = (entry) => {
+    const expiry = Number(entry?.expiry ?? entry?.expiresAt);
+    if (!Number.isFinite(expiry)) return null;
+
     const embeddedExpiry = typeof entry?.url === 'string' ? getEmbeddedStreamUrlExpiryMs(entry.url) : null;
-    const effectiveExpiry = Number.isFinite(embeddedExpiry)
+    return Number.isFinite(embeddedExpiry)
         ? Math.min(expiry, embeddedExpiry - STREAM_URL_EXPIRY_SAFETY_MARGIN_MS)
         : expiry;
+};
+
+export const isFreshCacheEntry = (entry, now = Date.now()) => {
+    const effectiveExpiry = getEffectiveCacheEntryExpiryMs(entry);
 
     return Boolean(
         entry &&
@@ -290,6 +300,12 @@ const createStreamResolutionFailureError = (videoId, cause) => {
     error.cause = cause;
     return error;
 };
+
+export const isResolverAbortError = (error) => (
+    error?.name === 'AbortError' ||
+    error?.code === 'ABORT_ERR' ||
+    /aborted/i.test(error?.message || '')
+);
 
 const throwIfAborted = (signal) => {
     if (signal?.aborted) {
@@ -901,6 +917,149 @@ export const resolveSeekableStreamUrl = async (videoId, quality = 'medium', { si
     }
 };
 
+export const normalizeStreamResourceVariant = (variant = STREAM_RESOURCE_VARIANTS.DEFAULT) => (
+    variant === STREAM_RESOURCE_VARIANTS.SEEKABLE
+        ? STREAM_RESOURCE_VARIANTS.SEEKABLE
+        : STREAM_RESOURCE_VARIANTS.DEFAULT
+);
+
+const createStreamResourceResult = ({
+    videoId,
+    quality,
+    variant,
+    cacheKey,
+    result,
+}) => {
+    const resolvedAt = Number(result?.resolvedAt) || Date.now();
+    const resolveTimeMs = Number(result?.resolveTimeMs ?? result?.resolveTime ?? 0);
+
+    return {
+        videoId,
+        quality,
+        variant,
+        url: result?.url || '',
+        headers: result?.headers || {},
+        cached: Boolean(result?.cached),
+        engine: result?.engine || 'unknown',
+        resolveTimeMs: Number.isFinite(resolveTimeMs) ? resolveTimeMs : 0,
+        resolvedAt,
+        expiresAt: getEffectiveCacheEntryExpiryMs(result),
+        cacheKey,
+        retryable: false,
+    };
+};
+
+export const resolveStreamResource = async ({
+    videoId,
+    quality = 'medium',
+    variant = STREAM_RESOURCE_VARIANTS.DEFAULT,
+    signal,
+    priority = 'normal',
+    forceRefresh = false,
+} = {}) => {
+    if (!videoId) {
+        throw new Error('videoId is required to resolve a stream resource');
+    }
+
+    const normalizedVariant = normalizeStreamResourceVariant(variant);
+    const cacheKey = getStreamCacheKey(videoId, quality, normalizedVariant);
+    const resolver = normalizedVariant === STREAM_RESOURCE_VARIANTS.SEEKABLE
+        ? resolveSeekableStreamUrl
+        : resolveStreamUrl;
+
+    const result = await resolver(videoId, quality, { signal, priority, forceRefresh });
+
+    return createStreamResourceResult({
+        videoId,
+        quality,
+        variant: normalizedVariant,
+        cacheKey,
+        result,
+    });
+};
+
+export const evictStreamResource = ({ videoId, quality = 'medium', variant = STREAM_RESOURCE_VARIANTS.DEFAULT } = {}) => {
+    if (!videoId) return false;
+    return evictFromCache(videoId, quality, normalizeStreamResourceVariant(variant));
+};
+
+export const prewarmStreamResource = ({
+    videoId,
+    quality = 'medium',
+    variant = STREAM_RESOURCE_VARIANTS.DEFAULT,
+    signal,
+    priority = 'low',
+} = {}) => (
+    resolveStreamResource({ videoId, quality, variant, signal, priority })
+);
+
+export const mapResolverError = (error) => {
+    if (error?.code !== 'STREAM_URL_RESOLUTION_FAILED') return null;
+
+    const timeout = error?.cause?.code === 'YTDLP_RESOLVE_TIMEOUT' ||
+        /timed out while resolving stream URL/i.test(error?.cause?.message || '');
+
+    if (timeout) {
+        return {
+            status: 504,
+            error: 'Stream URL resolution timed out',
+            details: error?.cause?.message || error.message,
+            retryable: true,
+        };
+    }
+
+    return {
+        status: 502,
+        error: 'Stream URL resolution failed',
+        details: error?.cause?.message || error.message,
+        retryable: false,
+    };
+};
+
+export const resolveStreamBatch = async (
+    requestedIds = [],
+    quality = 'high',
+    {
+        resolveStreamResourceImpl = resolveStreamResource,
+        mapError = (error) => ({ details: error.message }),
+        signal,
+        variant = STREAM_RESOURCE_VARIANTS.DEFAULT,
+        priority = 'low',
+    } = {}
+) => {
+    const results = [];
+    let cachedCount = 0;
+
+    for (const videoId of requestedIds) {
+        throwIfAborted(signal);
+
+        try {
+            const result = await resolveStreamResourceImpl({
+                videoId,
+                quality,
+                variant,
+                priority,
+                signal,
+            });
+            if (result.cached) cachedCount += 1;
+            results.push(result);
+        } catch (error) {
+            if (signal?.aborted || isResolverAbortError(error)) {
+                throw error;
+            }
+
+            results.push({
+                success: false,
+                videoId,
+                error: 'Failed to resolve stream URL',
+                ...mapError(error),
+            });
+        }
+    }
+
+    return { results, cachedCount };
+};
+
 /**
  * Clear the cache
  */
@@ -953,7 +1112,7 @@ export const extractVideoId = (url) => {
  * Prewarm a specific video URL
  */
 export const prewarmUrl = async (videoId, quality = 'medium') => {
-    return resolveStreamUrl(videoId, quality, { priority: 'low' });
+    return prewarmStreamResource({ videoId, quality });
 };
 
 /**
@@ -998,4 +1157,20 @@ export const getEngineHealth = async () => {
     }
 
     return health;
+};
+
+export const getResolverDiagnostics = async ({ includeHealth = false } = {}) => {
+    const cache = getCacheStats();
+    const diagnostics = {
+        provider: cache.engine,
+        variants: Object.values(STREAM_RESOURCE_VARIANTS),
+        cache,
+        timestamp: new Date().toISOString(),
+    };
+
+    if (includeHealth) {
+        diagnostics.engines = await getEngineHealth();
+    }
+
+    return diagnostics;
 };

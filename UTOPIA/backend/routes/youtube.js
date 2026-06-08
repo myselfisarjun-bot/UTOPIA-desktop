@@ -21,7 +21,7 @@ import {
   LYRICS_SUCCESS_TTL_SECONDS,
 } from "../utils/lyricsRequestCoordinator.js";
 import { recordSearchLatency, recordError, recordCircuitBreakerTrip, startOperation, endOperation } from '../utils/performanceMetrics.js';
-import { resolveStreamUrl } from '../utils/streamUrlCache.js';
+import { isResolverAbortError, resolveStreamBatch, resolveStreamResource } from '../utils/streamUrlCache.js';
 import logger from '../utils/logger.js';
 
 const BROWSE_ID_TRENDING = 'FEtrending';
@@ -2400,53 +2400,38 @@ export const createSerialTaskQueue = () => {
 
 const enqueueResolveBatch = createSerialTaskQueue();
 
-const createResolveBatchAbortError = () => {
-  const error = new Error('Resolve batch aborted');
-  error.name = 'AbortError';
-  return error;
-};
-
 const isResolveBatchAbortError = (error) => (
-  error?.name === 'AbortError' ||
-  error?.code === 'ABORT_ERR' ||
-  /aborted/i.test(error?.message || '')
+  isResolverAbortError(error)
 );
-
-const throwIfResolveBatchAborted = (signal) => {
-  if (signal?.aborted) {
-    throw createResolveBatchAbortError();
-  }
-};
 
 export const resolveBatchStreamUrls = async (
   requestedIds = [],
   quality = 'high',
-  { resolveStreamUrlImpl = resolveStreamUrl, mapError = devErrorDetails, signal } = {}
+  { resolveStreamUrlImpl = null, mapError = devErrorDetails, signal } = {}
 ) => {
-  const results = [];
-  let cachedCount = 0;
+  const resolveStreamResourceImpl = resolveStreamUrlImpl
+    ? ({ videoId, quality: requestedQuality, priority, signal: requestedSignal }) =>
+      resolveStreamUrlImpl(videoId, requestedQuality, { priority, signal: requestedSignal })
+    : resolveStreamResource;
 
-  for (const id of requestedIds) {
-    throwIfResolveBatchAborted(signal);
+  const batch = await resolveStreamBatch(requestedIds, quality, {
+    resolveStreamResourceImpl,
+    mapError,
+    signal,
+    variant: 'default',
+    priority: 'low',
+  });
 
-    try {
-      const result = await resolveStreamUrlImpl(id, quality, { priority: 'low', signal });
-      if (result.cached) cachedCount++;
-      results.push(result);
-    } catch (e) {
-      if (signal?.aborted || isResolveBatchAbortError(e)) {
-        throw e;
+  return {
+    ...batch,
+    results: batch.results.map((result) => {
+      if (result?.success !== false || !Object.prototype.hasOwnProperty.call(result, 'videoId')) {
+        return result;
       }
-
-      results.push({
-        success: false,
-        error: 'Failed to resolve stream URL',
-        ...mapError(e)
-      });
-    }
-  }
-
-  return { results, cachedCount };
+      const { videoId, ...legacyFailureResult } = result;
+      return legacyFailureResult;
+    }),
+  };
 };
 
 /**

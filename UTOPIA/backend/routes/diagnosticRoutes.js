@@ -5,6 +5,7 @@ import express from 'express';
 import logger from '../utils/logger.js';
 import { createYoutubeiClient, youtubeiContext, musicContext } from '../utils/youtubei.js';
 import { validateVideoId } from '../utils/validation.js';
+import { getResolverDiagnostics, mapResolverError, resolveStreamResource } from '../utils/streamUrlCache.js';
 
 const router = express.Router();
 
@@ -172,93 +173,81 @@ router.get('/resolution-test/:videoId', async (req, res) => {
         return res.status(400).json({ error: 'Invalid Video ID' });
     }
 
+    let resolverDiagnostics;
+    try {
+        resolverDiagnostics = await getResolverDiagnostics();
+    } catch (error) {
+        resolverDiagnostics = {
+            provider: 'unavailable',
+            error: error.message,
+        };
+    }
+
     const results = {
         videoId,
+        resolver: resolverDiagnostics,
         tests: {},
         timestamp: new Date().toISOString()
     };
 
-    // Test 1: ANDROID_MUSIC via PlayerService
+    // Test the same resolver contract used by playback without exposing raw URLs.
     try {
-        const playerServiceModule = await import('../src/services/PlayerService.js');
-        const ps = playerServiceModule.default;
-        await ps.initialize();
-
         const start = Date.now();
-        const streamData = await ps.getBestAudioStream(videoId);
+        const streamData = await resolveStreamResource({
+            videoId,
+            quality: 'medium',
+            variant: 'default',
+            priority: 'high',
+            forceRefresh: req.query.refresh === '1',
+        });
         const elapsed = Date.now() - start;
 
-        results.tests.ANDROID_MUSIC = {
+        results.tests.default = {
             success: !!streamData?.url,
             elapsed,
             hasUrl: !!streamData?.url,
-            bitrate: streamData?.bitrate,
-            itag: streamData?.itag
+            cached: streamData?.cached,
+            engine: streamData?.engine,
+            variant: streamData?.variant,
+            resolveTimeMs: streamData?.resolveTimeMs,
+            expiresAt: streamData?.expiresAt,
+            cacheKey: streamData?.cacheKey,
         };
     } catch (error) {
-        results.tests.ANDROID_MUSIC = {
+        results.tests.default = {
             success: false,
-            error: error.message
+            error: error.message,
+            resolverError: mapResolverError(error),
         };
     }
 
-    // Test 2: TV_CLIENT via YouTube.js
     try {
-        const { Innertube, UniversalCache } = await import('youtubei.js');
         const start = Date.now();
-
-        const yt = await Innertube.create({
-            cache: new UniversalCache(false),
-            generate_session_locally: true,
+        const streamData = await resolveStreamResource({
+            videoId,
+            quality: 'medium',
+            variant: 'seekable',
+            priority: 'high',
+            forceRefresh: req.query.refresh === '1',
         });
-
-        const info = await yt.getInfo(videoId);
-        const formats = info.streaming_data?.adaptive_formats || [];
-        const audioFormat = formats.find(f => f.itag === 251) || formats.find(f => f.itag === 140) || formats.find(f => f.has_audio);
-
-        let url = null;
-        let decipherType = null;
-        let formatDetails = null;
-
-        if (audioFormat) {
-            formatDetails = {
-                itag: audioFormat.itag,
-                hasUrl: !!audioFormat.url,
-                hasDecipher: typeof audioFormat.decipher === 'function',
-                mimeType: audioFormat.mime_type,
-                bitrate: audioFormat.bitrate
-            };
-
-            if (audioFormat.url) {
-                url = audioFormat.url;
-                decipherType = 'none';
-            } else if (typeof audioFormat.decipher === 'function') {
-                try {
-                    url = await audioFormat.decipher(yt.session.player);
-                    decipherType = 'decipher success';
-                } catch (e) {
-                    decipherType = 'decipher failed: ' + e.message;
-                }
-            } else {
-                decipherType = 'missing url and decipher function';
-            }
-        }
-
         const elapsed = Date.now() - start;
 
-        results.tests.TV_CLIENT = {
-            success: !!url,
+        results.tests.seekable = {
+            success: !!streamData?.url,
             elapsed,
-            formatsFound: formats.length,
-            audioFormatsFound: formats.filter(f => f.mime_type?.includes('audio')).length,
-            hasUrl: !!url,
-            decipherType,
-            formatDetails
+            hasUrl: !!streamData?.url,
+            cached: streamData?.cached,
+            engine: streamData?.engine,
+            variant: streamData?.variant,
+            resolveTimeMs: streamData?.resolveTimeMs,
+            expiresAt: streamData?.expiresAt,
+            cacheKey: streamData?.cacheKey,
         };
     } catch (error) {
-        results.tests.TV_CLIENT = {
+        results.tests.seekable = {
             success: false,
-            error: error.message
+            error: error.message,
+            resolverError: mapResolverError(error),
         };
     }
 

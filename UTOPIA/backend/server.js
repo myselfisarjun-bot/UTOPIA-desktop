@@ -155,16 +155,17 @@ app.get('/health', (req, res) => {
 app.get('/api/diagnostic', requireLocalDiagnostics, async (req, res) => {
   const apiKeys = getConfiguredApiKeys();
 
-  // Get cache stats
-  let cacheStats = {};
+  let resolverDiagnostics = {};
   try {
-    const { getCacheStats } = await import('./utils/streamUrlCache.js');
-    cacheStats = getCacheStats();
+    const { getResolverDiagnostics } = await import('./utils/streamUrlCache.js');
+    resolverDiagnostics = await getResolverDiagnostics();
   } catch (e) {
-    cacheStats = { error: e.message };
+    resolverDiagnostics = { cache: { error: e.message }, provider: 'unavailable' };
   }
 
-  const youtube = buildYoutubeRuntimeStatus(apiKeys);
+  const youtube = buildYoutubeRuntimeStatus(apiKeys, {
+    streamResolverProvider: resolverDiagnostics.provider,
+  });
 
   res.json({
     backend: {
@@ -175,7 +176,8 @@ app.get('/api/diagnostic', requireLocalDiagnostics, async (req, res) => {
       perfLogEnabled: process.env.PERF_LOG === '1',
     },
     youtube,
-    streamCache: cacheStats,
+    resolver: resolverDiagnostics,
+    streamCache: resolverDiagnostics.cache,
     streaming: {
       forceYtDlpResolver: process.env.FORCE_YTDLP === '1',
       legacyYtDlpStream: process.env.FORCE_LEGACY_YTDLP_STREAM === '1',
@@ -187,14 +189,14 @@ app.get('/api/diagnostic', requireLocalDiagnostics, async (req, res) => {
 // ANDROID_MUSIC engine health endpoint
 app.get('/api/diagnostic/innertube', requireLocalDiagnostics, async (req, res) => {
   try {
-    const { getEngineHealth, getCacheStats } = await import('./utils/streamUrlCache.js');
-    const health = await getEngineHealth();
-    const stats = getCacheStats();
+    const { getResolverDiagnostics } = await import('./utils/streamUrlCache.js');
+    const diagnostics = await getResolverDiagnostics({ includeHealth: true });
 
     res.json({
       status: 'OK',
-      engines: health,
-      cache: stats,
+      engines: diagnostics.engines,
+      cache: diagnostics.cache,
+      resolver: diagnostics,
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
