@@ -19,6 +19,23 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.on('system-lifecycle', handler);
         return () => ipcRenderer.removeListener('system-lifecycle', handler);
     },
+    onPlaybackCommand: (callback) => {
+        if (typeof callback !== 'function') return () => {};
+
+        const allowedCommands = new Set(['playPause', 'next', 'previous']);
+        const handler = (_event, payload) => {
+            if (payload && allowedCommands.has(payload.command)) {
+                callback({
+                    command: payload.command,
+                    source: payload.source === 'media-key' ? 'media-key' : 'unknown',
+                    occurredAt: Number.isFinite(payload.occurredAt) ? payload.occurredAt : Date.now(),
+                });
+            }
+        };
+
+        ipcRenderer.on('playback-command', handler);
+        return () => ipcRenderer.removeListener('playback-command', handler);
+    },
     openExternal: (url) => ipcRenderer.invoke('open-external-url', url),
     clipboard: {
         writeText: (text) => {

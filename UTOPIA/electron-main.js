@@ -180,28 +180,27 @@ function createWindow() {
     });
   }
 
-  const dispatchRendererShortcut = (key, code) => {
+  const sendRendererPlaybackCommand = (command) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
 
-    const eventInit = JSON.stringify({ key, code, bubbles: true });
-    mainWindow.webContents.executeJavaScript(
-      `window.dispatchEvent(new KeyboardEvent("keydown", ${eventInit}))`
-    ).catch((error) => {
-      console.error(`Failed to dispatch media shortcut ${code}:`, error.message);
+    mainWindow.webContents.send('playback-command', {
+      command,
+      source: 'media-key',
+      occurredAt: Date.now(),
     });
   };
 
   // Register media keyboard shortcuts
   globalShortcut.register('MediaPlayPause', () => {
-    dispatchRendererShortcut(' ', 'Space');
+    sendRendererPlaybackCommand('playPause');
   });
 
   globalShortcut.register('MediaNextTrack', () => {
-    dispatchRendererShortcut('n', 'KeyN');
+    sendRendererPlaybackCommand('next');
   });
 
   globalShortcut.register('MediaPreviousTrack', () => {
-    dispatchRendererShortcut('p', 'KeyP');
+    sendRendererPlaybackCommand('previous');
   });
 
   mainWindow.on('closed', () => {

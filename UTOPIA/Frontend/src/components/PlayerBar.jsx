@@ -8,6 +8,7 @@ import useStore from '../store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import SongMenu from './SongMenu';
 import { usePlayback } from '../hooks/usePlayback';
+import { usePlaybackCoordinator } from '../hooks/usePlaybackCoordinator';
 
 const END_DISPLAY_EPSILON_SECONDS = 0.05;
 
@@ -172,18 +173,49 @@ const PlayerBar = () => {
         };
     }, [currentTime, duration]);
 
+    // Track availability check (needed for keyboard shortcuts and UI)
+    const hasTrack = !!currentTrack;
+    const hasFiniteDuration = Number.isFinite(duration) && duration > 0;
+    const isPlaybackAtEnd = hasFiniteDuration && currentTime >= Math.max(0, duration - END_DISPLAY_EPSILON_SECONDS);
+    const playbackCoordinator = usePlaybackCoordinator({
+        audioRef,
+        currentTrack,
+        currentTime,
+        duration,
+        handleSeek,
+        hasFiniteDuration,
+        hasTrack,
+        isPlaybackAtEnd,
+        isPlaying,
+        playLoadedAudioImmediately,
+        playNext,
+        playPrevious,
+        playTrackImmediately,
+        setIsPlaying,
+        toggleRepeat,
+        toggleShuffle,
+    });
+
     // Register global seek handler for LyricsPanel click-to-seek
     useEffect(() => {
         const store = useStore.getState();
-        store.setSeekHandler(handleSeek);
-        store.setPlaybackController({ playTrack: playTrackImmediately });
+        store.setSeekHandler(playbackCoordinator.seekTo);
+        store.setPlaybackController({
+            next: playbackCoordinator.next,
+            pause: playbackCoordinator.pause,
+            play: playbackCoordinator.play,
+            playPause: playbackCoordinator.playPause,
+            playTrack: playbackCoordinator.playTrack,
+            previous: playbackCoordinator.previous,
+            seekTo: playbackCoordinator.seekTo,
+        });
 
         return () => {
             const currentStore = useStore.getState();
             currentStore.setSeekHandler(null);
             currentStore.setPlaybackController(null);
         };
-    }, [handleSeek, playTrackImmediately]);
+    }, [playbackCoordinator]);
 
     // === MEDIA SESSION API (System Controls) ===
     useEffect(() => {
@@ -201,10 +233,7 @@ const PlayerBar = () => {
             }
         };
         const seekByOffset = (offset) => {
-            const { currentTime: mediaCurrentTime, duration: mediaDuration } = mediaSessionSeekStateRef.current;
-            if (!Number.isFinite(mediaDuration) || mediaDuration <= 0) return;
-            const baseTime = Number.isFinite(mediaCurrentTime) ? mediaCurrentTime : 0;
-            handleSeek(Math.min(Math.max(baseTime + offset, 0), mediaDuration));
+            playbackCoordinator.seekBy(offset);
         };
 
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -215,20 +244,10 @@ const PlayerBar = () => {
             ] : []
         });
 
-        setMediaActionHandler('play', () => {
-            const audio = audioRef.current;
-
-            if ((!audio?.src || audio?.error) && currentTrack) {
-                const started = playTrackImmediately(currentTrack);
-                if (started) setIsPlaying(true);
-                return;
-            }
-
-            setIsPlaying(true);
-        });
-        setMediaActionHandler('pause', () => setIsPlaying(false));
-        setMediaActionHandler('previoustrack', playPrevious);
-        setMediaActionHandler('nexttrack', () => playNext(true));
+        setMediaActionHandler('play', playbackCoordinator.play);
+        setMediaActionHandler('pause', playbackCoordinator.pause);
+        setMediaActionHandler('previoustrack', playbackCoordinator.previous);
+        setMediaActionHandler('nexttrack', () => playbackCoordinator.next(true));
         setMediaActionHandler('seekbackward', (details = {}) => {
             seekByOffset(-Math.abs(Number(details.seekOffset) || 10));
         });
@@ -240,7 +259,7 @@ const PlayerBar = () => {
             if (!Number.isFinite(mediaDuration) || mediaDuration <= 0) return;
             const seekTime = Number(details.seekTime);
             if (!Number.isFinite(seekTime)) return;
-            handleSeek(Math.min(Math.max(seekTime, 0), mediaDuration));
+            playbackCoordinator.seekTo(Math.min(Math.max(seekTime, 0), mediaDuration));
         });
 
         return () => {
@@ -256,11 +275,7 @@ const PlayerBar = () => {
         };
     }, [
         currentTrack,
-        handleSeek,
-        playTrackImmediately,
-        setIsPlaying,
-        playPrevious,
-        playNext
+        playbackCoordinator
     ]);
 
 
@@ -334,43 +349,33 @@ const PlayerBar = () => {
         }
     }, [currentTrack, currentTime, duration, isPlaying]);
 
-    // Track availability check (needed for keyboard shortcuts and UI)
-    const hasTrack = !!currentTrack;
-    const hasFiniteDuration = Number.isFinite(duration) && duration > 0;
-    const isPlaybackAtEnd = hasFiniteDuration && currentTime >= Math.max(0, duration - END_DISPLAY_EPSILON_SECONDS);
-
     const handlePlayPauseClick = useCallback(() => {
-        if (!hasTrack) return;
+        playbackCoordinator.playPause();
+    }, [playbackCoordinator]);
 
-        if (isPlaying) {
-            setIsPlaying(false);
-            return;
-        }
+    useEffect(() => {
+        const unsubscribe = window.electronAPI?.onPlaybackCommand?.((event) => {
+            switch (event?.command) {
+                case 'playPause':
+                    playbackCoordinator.playPause();
+                    break;
+                case 'next':
+                    playbackCoordinator.next(true);
+                    break;
+                case 'previous':
+                    playbackCoordinator.previous();
+                    break;
+                default:
+                    break;
+            }
+        });
 
-        const audio = audioRef.current;
-        if (!audio) {
-            setIsPlaying(true);
-            return;
-        }
-
-        if (isPlaybackAtEnd || audio.ended) {
-            handleSeek(0);
-            setIsPlaying(true);
-            return;
-        }
-
-        if ((!audio.src || audio.error) && currentTrack) {
-            const started = playTrackImmediately(currentTrack);
-            if (started) setIsPlaying(true);
-            return;
-        }
-
-        if (playLoadedAudioImmediately()) {
-            return;
-        }
-
-        setIsPlaying(true);
-    }, [currentTrack, handleSeek, hasTrack, isPlaybackAtEnd, isPlaying, playLoadedAudioImmediately, playTrackImmediately, setIsPlaying]);
+        return () => {
+            if (typeof unsubscribe === 'function') {
+                unsubscribe();
+            }
+        };
+    }, [playbackCoordinator]);
 
     // === GLOBAL KEYBOARD SHORTCUTS ===
     useEffect(() => {
@@ -396,17 +401,11 @@ const PlayerBar = () => {
                     break;
                 case 'ArrowLeft':
                     e.preventDefault();
-                    if (hasTrack && Number.isFinite(duration) && duration > 0) {
-                        const newTime = Math.max(0, currentTime - 5);
-                        handleSeek(newTime);
-                    }
+                    playbackCoordinator.seekBy(-5);
                     break;
                 case 'ArrowRight':
                     e.preventDefault();
-                    if (hasTrack && Number.isFinite(duration) && duration > 0) {
-                        const newTime = Math.min(duration, currentTime + 5);
-                        handleSeek(newTime);
-                    }
+                    playbackCoordinator.seekBy(5);
                     break;
                 case 'ArrowUp':
                     e.preventDefault();
@@ -422,19 +421,19 @@ const PlayerBar = () => {
                     break;
                 case 'KeyN':
                     e.preventDefault();
-                    if (hasTrack) playNext(true);
+                    playbackCoordinator.next(true);
                     break;
                 case 'KeyP':
                     e.preventDefault();
-                    if (hasTrack) playPrevious();
+                    playbackCoordinator.previous();
                     break;
                 case 'KeyS':
                     e.preventDefault();
-                    if (hasTrack) toggleShuffle();
+                    playbackCoordinator.shuffle();
                     break;
                 case 'KeyR':
                     e.preventDefault();
-                    if (hasTrack) toggleRepeat();
+                    playbackCoordinator.repeat();
                     break;
                 case 'KeyQ':
                     e.preventDefault();
@@ -447,7 +446,7 @@ const PlayerBar = () => {
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [hasTrack, handlePlayPauseClick, currentTime, duration, handleSeek, volume, setVolume, isMuted, setMuted, playNext, playPrevious, toggleShuffle, toggleRepeat, toggleQueue]);
+    }, [handlePlayPauseClick, isMuted, playbackCoordinator, setMuted, setVolume, toggleQueue, volume]);
 
     // Local interaction state
     const [isDragging, setIsDragging] = useState(false);
@@ -511,8 +510,8 @@ const PlayerBar = () => {
         dragTimeRef.current = nextTime;
         setIsDragging(false);
         setDragTime(nextTime);
-        handleSeek(nextTime);
-    }, [clampSeekTime, handleSeek, hasFiniteDuration]);
+        playbackCoordinator.seekTo(nextTime);
+    }, [clampSeekTime, hasFiniteDuration, playbackCoordinator]);
 
     const clearScrubPreview = useCallback(() => {
         const fallbackTime = mediaSessionSeekStateRef.current.currentTime;
@@ -783,7 +782,7 @@ const PlayerBar = () => {
                         type="button"
                         aria-label={isShuffling ? 'Turn shuffle off' : 'Turn shuffle on'}
                         aria-pressed={isShuffling}
-                        onClick={toggleShuffle}
+                        onClick={playbackCoordinator.shuffle}
                         className={`hidden sm:flex w-[44px] h-[44px] items-center justify-center relative group transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50 ${isShuffling
                             ? 'text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.4)]' // White glow for active
                             : 'text-[#b3b3b3] hover:text-white'
@@ -797,7 +796,7 @@ const PlayerBar = () => {
                         )}
                     </button>
 
-                    <button type="button" aria-label="Previous track" onClick={playPrevious} className="w-[44px] h-[44px] flex items-center justify-center text-[#b3b3b3] hover:text-white transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50" title="Previous" disabled={!hasTrack}>
+                    <button type="button" aria-label="Previous track" onClick={playbackCoordinator.previous} className="w-[44px] h-[44px] flex items-center justify-center text-[#b3b3b3] hover:text-white transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50" title="Previous" disabled={!hasTrack}>
                         <FiSkipBack size={24} className="fill-current" />
                     </button>
 
@@ -821,7 +820,7 @@ const PlayerBar = () => {
                         )}
                     </button>
 
-                    <button type="button" aria-label="Next track" onClick={() => playNext(true)} className="w-[44px] h-[44px] flex items-center justify-center text-[#b3b3b3] hover:text-white transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50" title="Next" disabled={!hasTrack}>
+                    <button type="button" aria-label="Next track" onClick={() => playbackCoordinator.next(true)} className="w-[44px] h-[44px] flex items-center justify-center text-[#b3b3b3] hover:text-white transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50" title="Next" disabled={!hasTrack}>
                         <FiSkipForward size={24} className="fill-current" />
                     </button>
 
@@ -830,7 +829,7 @@ const PlayerBar = () => {
                         type="button"
                         aria-label={repeatMode === 'off' ? 'Turn repeat on' : repeatMode === 'one' ? 'Repeat one track' : 'Repeat all tracks'}
                         aria-pressed={repeatMode !== 'off'}
-                        onClick={toggleRepeat}
+                        onClick={playbackCoordinator.repeat}
                         className={`hidden sm:flex w-[44px] h-[44px] items-center justify-center relative group transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50 ${repeatMode !== 'off'
                             ? 'text-white'
                             : 'text-[#b3b3b3] hover:text-white'
@@ -859,7 +858,7 @@ const PlayerBar = () => {
                         type="button"
                         aria-label={isShuffling ? 'Turn shuffle off' : 'Turn shuffle on'}
                         aria-pressed={isShuffling}
-                        onClick={toggleShuffle}
+                        onClick={playbackCoordinator.shuffle}
                         className={`w-[44px] h-[44px] flex items-center justify-center relative group transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50 ${isShuffling
                             ? 'text-white drop-shadow-[0_0_8px_rgba(255,255,255,0.4)]'
                             : 'text-[#b3b3b3] hover:text-white'
@@ -877,7 +876,7 @@ const PlayerBar = () => {
                         type="button"
                         aria-label={repeatMode === 'off' ? 'Turn repeat on' : repeatMode === 'one' ? 'Repeat one track' : 'Repeat all tracks'}
                         aria-pressed={repeatMode !== 'off'}
-                        onClick={toggleRepeat}
+                        onClick={playbackCoordinator.repeat}
                         className={`w-[44px] h-[44px] flex items-center justify-center relative group transition-all duration-[300ms] cubic-bezier(0.16, 1, 0.3, 1) disabled:cursor-not-allowed disabled:opacity-50 ${repeatMode !== 'off'
                             ? 'text-white'
                             : 'text-[#b3b3b3] hover:text-white'

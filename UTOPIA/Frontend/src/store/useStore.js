@@ -171,13 +171,81 @@ const moveItem = (items, fromIndex, toIndex) => {
     return nextItems;
 };
 
-const removeTrackOccurrence = (items, trackToRemove) => {
+const getMovedOccurrenceIndex = (activeIndex, fromIndex, toIndex) => {
+    if (activeIndex < 0) return -1;
+    if (fromIndex === activeIndex) return toIndex;
+
+    if (fromIndex < activeIndex && toIndex >= activeIndex) {
+        return activeIndex - 1;
+    }
+
+    if (fromIndex > activeIndex && toIndex <= activeIndex) {
+        return activeIndex + 1;
+    }
+
+    return activeIndex;
+};
+
+const getTrackOccurrenceRank = (items, track, index) => {
+    if (!Array.isArray(items) || !track || index < 0) return 0;
+
+    const compareByIdentity = items.some((item) => item === track);
+    const matchesTrack = (item) => compareByIdentity
+        ? item === track
+        : item?.id === track.id;
+
+    let rank = 0;
+    for (let itemIndex = 0; itemIndex < Math.min(index, items.length); itemIndex += 1) {
+        if (matchesTrack(items[itemIndex])) {
+            rank += 1;
+        }
+    }
+
+    return rank;
+};
+
+const findTrackOccurrenceIndexByRank = (items, track, occurrenceRank = 0) => {
+    if (!Array.isArray(items) || !track) return -1;
+
+    const compareByIdentity = items.some((item) => item === track);
+    const matchesTrack = (item) => compareByIdentity
+        ? item === track
+        : item?.id === track.id;
+
+    let seenMatches = 0;
+    for (let index = 0; index < items.length; index += 1) {
+        if (!matchesTrack(items[index])) continue;
+
+        if (seenMatches === occurrenceRank) {
+            return index;
+        }
+
+        seenMatches += 1;
+    }
+
+    return -1;
+};
+
+const removeTrackOccurrence = (items, trackToRemove, occurrenceRank = 0) => {
     if (!Array.isArray(items) || !trackToRemove) return Array.isArray(items) ? [...items] : [];
 
-    const identityIndex = items.findIndex((track) => track === trackToRemove);
-    const removeIndex = identityIndex !== -1
-        ? identityIndex
-        : items.findIndex((track) => track?.id === trackToRemove.id);
+    const compareByIdentity = items.some((track) => track === trackToRemove);
+    const matchesTrack = (track) => compareByIdentity
+        ? track === trackToRemove
+        : track?.id === trackToRemove.id;
+
+    let removeIndex = -1;
+    let seenMatches = 0;
+    for (let index = 0; index < items.length; index += 1) {
+        if (!matchesTrack(items[index])) continue;
+
+        if (seenMatches === occurrenceRank) {
+            removeIndex = index;
+            break;
+        }
+
+        seenMatches += 1;
+    }
 
     if (removeIndex === -1) return [...items];
 
@@ -304,8 +372,8 @@ const useStore = create(
             setCurrentTrack: (track) => {
                 // Find if track is in queue, if not add it(?). 
                 // Simple setter for now, typically handled by playTrack
-                const { queue } = get();
-                const index = track ? queue.findIndex(t => t.id === track.id) : -1;
+                const { queue, currentIndex } = get();
+                const index = track ? findTrackOccurrenceIndex(queue, track, currentIndex) : -1;
                 set((state) => ({
                     currentTrack: track,
                     progress: 0,
@@ -544,7 +612,12 @@ const useStore = create(
                 newQueue.splice(insertIndex, 0, track);
 
                 const newOriginalQueue = (originalQueue.length > 0 ? originalQueue : queue).slice();
-                const originalCurrentIndex = findTrackOccurrenceIndex(newOriginalQueue, currentTrack);
+                const currentOccurrenceRank = getTrackOccurrenceRank(queue, currentTrack, effectiveCurrentIndex);
+                const originalCurrentIndex = findTrackOccurrenceIndexByRank(
+                    newOriginalQueue,
+                    currentTrack,
+                    currentOccurrenceRank
+                );
                 const originalInsertIndex = originalCurrentIndex >= 0
                     ? originalCurrentIndex + 1
                     : Math.max(0, Math.min(newOriginalQueue.length, insertIndex));
@@ -567,7 +640,8 @@ const useStore = create(
 
                 const newQueue = [...queue];
                 const [removedTrack] = newQueue.splice(index, 1);
-                const newOriginalQueue = removeTrackOccurrence(originalQueue, removedTrack);
+                const removedOccurrenceRank = getTrackOccurrenceRank(queue, removedTrack, index);
+                const newOriginalQueue = removeTrackOccurrence(originalQueue, removedTrack, removedOccurrenceRank);
 
                 // Adjust current index if needed
                 let newIndex = currentIndex;
@@ -612,9 +686,8 @@ const useStore = create(
 
                 const nextQueue = moveItem(queue, fromIndex, toIndex);
                 const activeTrack = currentTrack || queue[currentIndex] || null;
-                const nextCurrentIndex = activeTrack
-                    ? findTrackOccurrenceIndex(nextQueue, activeTrack)
-                    : -1;
+                const activeQueueIndex = findTrackOccurrenceIndex(queue, activeTrack, currentIndex);
+                const nextCurrentIndex = getMovedOccurrenceIndex(activeQueueIndex, fromIndex, toIndex);
 
                 set({
                     queue: nextQueue,
