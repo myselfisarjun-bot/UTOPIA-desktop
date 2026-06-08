@@ -190,18 +190,22 @@ function createWindow() {
     });
   };
 
+  const registerMediaShortcut = (accelerator, command) => {
+    const registered = globalShortcut.register(accelerator, () => {
+      sendRendererPlaybackCommand(command);
+    });
+
+    if (!registered) {
+      console.warn(`Failed to register ${accelerator}; ${command} media-key command will be unavailable.`);
+    }
+
+    return registered;
+  };
+
   // Register media keyboard shortcuts
-  globalShortcut.register('MediaPlayPause', () => {
-    sendRendererPlaybackCommand('playPause');
-  });
-
-  globalShortcut.register('MediaNextTrack', () => {
-    sendRendererPlaybackCommand('next');
-  });
-
-  globalShortcut.register('MediaPreviousTrack', () => {
-    sendRendererPlaybackCommand('previous');
-  });
+  registerMediaShortcut('MediaPlayPause', 'playPause');
+  registerMediaShortcut('MediaNextTrack', 'next');
+  registerMediaShortcut('MediaPreviousTrack', 'previous');
 
   mainWindow.on('closed', () => {
     mainWindow = null;
