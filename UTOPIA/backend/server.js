@@ -259,9 +259,17 @@ app.use((err, req, res, next) => {
 });
 
 // Graceful shutdown
-const shutdown = () => {
+let shutdownStarted = false;
+const shutdown = async () => {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+
   logger.info('Shutting down, cleaning up processes...');
-  audioController.cleanupAudioProcesses();
+  try {
+    await audioController.cleanupAudioProcesses();
+  } catch (error) {
+    logger.error('Failed to clean up audio processes during shutdown', { error: error.message });
+  }
   process.exit(0);
 };
 

@@ -103,6 +103,7 @@ export const usePlayback = (audioRef) => {
     const fadeFrameRef = useRef(null);
     const progressFrameRef = useRef(null);
     const lastPublishedTimeRef = useRef(0);
+    const sourceEventCleanupsRef = useRef([]);
 
     // Duration
     const durationRef = useRef(0);
@@ -152,8 +153,47 @@ export const usePlayback = (audioRef) => {
         return `${API_BASE}/mp3?${params.toString()}`;
     }, []);
 
-    const resetAudioClockBeforeSourceSwap = useCallback((audio, reason) => {
+    const clearSourceEventListeners = useCallback(() => {
+        const cleanups = sourceEventCleanupsRef.current.splice(0);
+        cleanups.forEach((cleanup) => {
+            try {
+                cleanup();
+            } catch (error) {
+                if (import.meta.env.DEV) {
+                    console.debug('[usePlayback] Unable to clear stale audio listener:', error);
+                }
+            }
+        });
+    }, []);
+
+    const registerSourceEventListener = useCallback((audio, eventName, listener) => {
+        if (!audio) return () => {};
+
+        let isRegistered = true;
+        const cleanup = () => {
+            if (!isRegistered) return;
+            isRegistered = false;
+            audio.removeEventListener(eventName, listener);
+            sourceEventCleanupsRef.current = sourceEventCleanupsRef.current.filter(item => item !== cleanup);
+        };
+
+        audio.addEventListener(eventName, listener);
+        sourceEventCleanupsRef.current.push(cleanup);
+        return cleanup;
+    }, []);
+
+    const releaseAudioSourceBeforeSourceSwap = useCallback((audio, reason) => {
         if (!audio) return;
+
+        clearSourceEventListeners();
+
+        try {
+            audio.pause();
+        } catch (error) {
+            if (import.meta.env.DEV) {
+                console.debug(`[usePlayback] Unable to pause audio before ${reason}:`, error);
+            }
+        }
 
         try {
             if (audio.currentTime !== 0) {
@@ -164,7 +204,16 @@ export const usePlayback = (audioRef) => {
                 console.debug(`[usePlayback] Unable to reset audio clock before ${reason}:`, error);
             }
         }
-    }, []);
+
+        try {
+            audio.removeAttribute('src');
+            audio.load();
+        } catch (error) {
+            if (import.meta.env.DEV) {
+                console.debug(`[usePlayback] Unable to release audio source before ${reason}:`, error);
+            }
+        }
+    }, [clearSourceEventListeners]);
 
     // === HELPER: Clear Stall Timeout ===
     const clearStallTimeout = useCallback(() => {
@@ -384,11 +433,11 @@ export const usePlayback = (audioRef) => {
                     });
                 }
             }
-            audio.removeEventListener('loadeddata', onLoadedData);
+            removeLoadedData();
         };
 
-        audio.addEventListener('loadeddata', onLoadedData);
-        resetAudioClockBeforeSourceSwap(audio, 'immediate play');
+        releaseAudioSourceBeforeSourceSwap(audio, 'immediate play');
+        const removeLoadedData = registerSourceEventListener(audio, 'loadeddata', onLoadedData);
         audio.src = streamUrl;
         audio.load();
 
@@ -406,12 +455,12 @@ export const usePlayback = (audioRef) => {
                 }
             }
 
-            audio.removeEventListener('loadeddata', onLoadedData);
+            removeLoadedData();
             handleImmediatePlayFailure(e, track, streamUrl, 'Immediate play');
         });
 
         return true;
-    }, [audioRef, buildStreamUrl, settings?.audioQuality, settings?.normalizeVolume, setIsPlaying, showToast, recordPlayStart, handleImmediatePlayFailure, resetAudioClockBeforeSourceSwap, publishPlaybackTime]);
+    }, [audioRef, buildStreamUrl, settings?.audioQuality, settings?.normalizeVolume, setIsPlaying, showToast, recordPlayStart, handleImmediatePlayFailure, registerSourceEventListener, releaseAudioSourceBeforeSourceSwap, publishPlaybackTime]);
 
     const playLoadedAudioImmediately = useCallback(() => {
         const audio = audioRef.current;
@@ -487,15 +536,11 @@ export const usePlayback = (audioRef) => {
                 recordPlayStart(currentTrack.id, metaDuration);
             }
 
-            resetAudioClockBeforeSourceSwap(audio, hasTrackChanged ? 'track load' : 'settings reload');
-            audio.src = streamUrl;
-            audio.load();
-
             // Handle playback after audio is ready
             const onCanPlay = () => {
                 // Skip if we're in a seek operation - handleSeek has its own handler
                 if (isSeekingRef.current) {
-                    audio.removeEventListener('loadeddata', onCanPlay);
+                    removeCanPlay();
                     return;
                 }
 
@@ -518,14 +563,17 @@ export const usePlayback = (audioRef) => {
                         });
                     }
                 }
-                audio.removeEventListener('loadeddata', onCanPlay);
+                removeCanPlay();
             };
-            audio.addEventListener('loadeddata', onCanPlay);
+            releaseAudioSourceBeforeSourceSwap(audio, hasTrackChanged ? 'track load' : 'settings reload');
+            const removeCanPlay = registerSourceEventListener(audio, 'loadeddata', onCanPlay);
+            audio.src = streamUrl;
+            audio.load();
         };
 
         loadTrack();
 
-    }, [currentTrack?.id, playbackVersion, settings?.audioQuality, settings?.normalizeVolume, buildStreamUrl, setIsPlaying, showToast, recordPlayStart, handlePlayFailure, resetAudioClockBeforeSourceSwap, publishPlaybackTime]); // Removed isPlaying - use isPlayingRef instead
+    }, [currentTrack?.id, playbackVersion, settings?.audioQuality, settings?.normalizeVolume, buildStreamUrl, setIsPlaying, showToast, recordPlayStart, handlePlayFailure, registerSourceEventListener, releaseAudioSourceBeforeSourceSwap, publishPlaybackTime]); // Removed isPlaying - use isPlayingRef instead
 
     useEffect(() => {
         if (currentTrack || !audioRef.current) return;
@@ -533,9 +581,7 @@ export const usePlayback = (audioRef) => {
         const audio = audioRef.current;
         clearStallTimeout();
 
-        audio.pause();
-        audio.removeAttribute('src');
-        audio.load();
+        releaseAudioSourceBeforeSourceSwap(audio, 'track clear');
 
         loadedTrackIdRef.current = null;
         loadedPlaybackVersionRef.current = 0;
@@ -553,7 +599,7 @@ export const usePlayback = (audioRef) => {
         publishPlaybackTime(0, { force: true });
         setDuration(0);
         setIsLoading(false);
-    }, [audioRef, clearStallTimeout, currentTrack, publishPlaybackTime]);
+    }, [audioRef, clearStallTimeout, currentTrack, publishPlaybackTime, releaseAudioSourceBeforeSourceSwap]);
 
     // === 2. TRACK PREWARMING (prefetch next 3 tracks when gapless playback is enabled) ===
     useEffect(() => {
@@ -676,9 +722,6 @@ export const usePlayback = (audioRef) => {
         const streamUrl = buildStreamUrl(currentTrack.id, currentQuality, currentNormalize, { t: Date.now() });
 
         setIsLoading(true);
-        resetAudioClockBeforeSourceSwap(audio, 'stall recovery');
-        audio.src = streamUrl;
-        audio.load();
 
         // Resume from last position when ready
         const recoveryTrackId = currentTrack.id;
@@ -686,7 +729,7 @@ export const usePlayback = (audioRef) => {
             const liveTrackId = useStore.getState().currentTrack?.id || null;
             if (!shouldApplyAsyncPlaybackResult({ requestedTrackId: recoveryTrackId, currentTrackId: liveTrackId })) {
                 isRecoveringRef.current = false;
-                audio.removeEventListener('canplay', onCanPlay);
+                removeCanPlay();
                 return;
             }
 
@@ -701,11 +744,14 @@ export const usePlayback = (audioRef) => {
             setIsLoading(false);
             isRecoveringRef.current = false;
             retryCountRef.current = 0; // Reset retries on successful recovery
-            audio.removeEventListener('canplay', onCanPlay);
+            removeCanPlay();
         };
 
-        audio.addEventListener('canplay', onCanPlay);
-    }, [currentTrack, isPlaying, playNext, settings, clearStallTimeout, buildStreamUrl, resetAudioClockBeforeSourceSwap]);
+        releaseAudioSourceBeforeSourceSwap(audio, 'stall recovery');
+        const removeCanPlay = registerSourceEventListener(audio, 'canplay', onCanPlay);
+        audio.src = streamUrl;
+        audio.load();
+    }, [currentTrack, isPlaying, playNext, settings, clearStallTimeout, buildStreamUrl, registerSourceEventListener, releaseAudioSourceBeforeSourceSwap]);
 
     // === EVENT HANDLERS ===
 
@@ -905,15 +951,12 @@ export const usePlayback = (audioRef) => {
             const freshUrl = buildStreamUrl(currentTrack.id, currentQuality, currentNormalize, { t: Date.now() });
 
             setIsLoading(true);
-            resetAudioClockBeforeSourceSwap(audio, 'audio error retry');
-            audio.src = freshUrl;
-            audio.load();
 
             const retryTrackId = currentTrack.id;
             const onRetryCanPlay = () => {
                 const liveTrackId = useStore.getState().currentTrack?.id || null;
                 if (!shouldApplyAsyncPlaybackResult({ requestedTrackId: retryTrackId, currentTrackId: liveTrackId })) {
-                    audio.removeEventListener('canplay', onRetryCanPlay);
+                    removeRetryCanPlay();
                     return;
                 }
 
@@ -924,9 +967,12 @@ export const usePlayback = (audioRef) => {
                     });
                 }
                 setIsLoading(false);
-                audio.removeEventListener('canplay', onRetryCanPlay);
+                removeRetryCanPlay();
             };
-            audio.addEventListener('canplay', onRetryCanPlay);
+            releaseAudioSourceBeforeSourceSwap(audio, 'audio error retry');
+            const removeRetryCanPlay = registerSourceEventListener(audio, 'canplay', onRetryCanPlay);
+            audio.src = freshUrl;
+            audio.load();
             return;
         }
 
@@ -979,7 +1025,7 @@ export const usePlayback = (audioRef) => {
                 playNext(true);
             }
         }, backoffDelay);
-    }, [currentIndex, currentTrack, playNext, clearStallTimeout, showToast, isPlaying, settings, buildStreamUrl, resetAudioClockBeforeSourceSwap, setIsPlaying, showStreamErrorToast]);
+    }, [currentIndex, currentTrack, playNext, clearStallTimeout, showToast, isPlaying, settings, buildStreamUrl, registerSourceEventListener, releaseAudioSourceBeforeSourceSwap, setIsPlaying, showStreamErrorToast]);
 
     const handleSeek = useCallback((newTime) => {
         const audio = audioRef.current;
@@ -1073,10 +1119,6 @@ export const usePlayback = (audioRef) => {
         const currentNormalize = settings?.normalizeVolume || false;
         const seekStreamUrl = buildStreamUrl(currentTrack.id, currentQuality, currentNormalize, { seek: Math.floor(targetTime) });
 
-        resetAudioClockBeforeSourceSwap(audio, 'remote seek');
-        audio.src = seekStreamUrl;
-        audio.load();
-
         const seekTrackId = currentTrack.id;
         const onCanPlay = () => {
             const liveTrackId = useStore.getState().currentTrack?.id || null;
@@ -1084,7 +1126,7 @@ export const usePlayback = (audioRef) => {
                 seekRequestId !== seekRequestIdRef.current ||
                 !shouldApplyAsyncPlaybackResult({ requestedTrackId: seekTrackId, currentTrackId: liveTrackId })
             ) {
-                audio.removeEventListener('canplay', onCanPlay);
+                removeCanPlay();
                 return;
             }
 
@@ -1096,11 +1138,14 @@ export const usePlayback = (audioRef) => {
                 });
             }
             setIsLoading(false);
-            audio.removeEventListener('canplay', onCanPlay);
+            removeCanPlay();
         };
 
-        audio.addEventListener('canplay', onCanPlay);
-    }, [audioRef, buildStreamUrl, clearStallTimeout, currentTrack, handlePlayFailure, isPlaying, publishPlaybackTime, recordPlayEnd, resetAudioClockBeforeSourceSwap, settings]);
+        releaseAudioSourceBeforeSourceSwap(audio, 'remote seek');
+        const removeCanPlay = registerSourceEventListener(audio, 'canplay', onCanPlay);
+        audio.src = seekStreamUrl;
+        audio.load();
+    }, [audioRef, buildStreamUrl, clearStallTimeout, currentTrack, handlePlayFailure, isPlaying, publishPlaybackTime, recordPlayEnd, registerSourceEventListener, releaseAudioSourceBeforeSourceSwap, settings]);
 
     // === CLEANUP ===
     useEffect(() => {
@@ -1110,8 +1155,9 @@ export const usePlayback = (audioRef) => {
                 cancelAnimationFrame(fadeFrameRef.current);
             }
             stopProgressTicker();
+            releaseAudioSourceBeforeSourceSwap(audioRef.current, 'playback unmount');
         };
-    }, [clearStallTimeout, stopProgressTicker]);
+    }, [audioRef, clearStallTimeout, releaseAudioSourceBeforeSourceSwap, stopProgressTicker]);
 
     return {
         isLoading,

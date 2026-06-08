@@ -70,6 +70,7 @@ const createClientAbortSignal = (req, res) => {
     } else {
         req?.once?.('aborted', abort);
         res?.once?.('close', abort);
+        res?.once?.('finish', abort);
     }
 
     return controller.signal;
@@ -323,6 +324,7 @@ const streamSeekableDirectFfmpeg = ({
     let settled = false;
     let operationEnded = false;
     let stderrOutput = '';
+    let clientCloseHandled = false;
 
     const markOperationEnd = () => {
         if (operationEnded) return;
@@ -337,11 +339,14 @@ const streamSeekableDirectFfmpeg = ({
         if (!handled) {
             req?.off?.('aborted', handleClientClose);
             res.off('close', handleClientClose);
+            res.off('finish', handleClientClose);
         }
         resolve(handled);
     };
 
     const handleClientClose = () => {
+        if (clientCloseHandled) return;
+        clientCloseHandled = true;
         void terminateProcessTree(directUrlFf, 'SIGTERM');
         activeProcesses.delete(directUrlFf);
         if (!responseStarted) {
@@ -359,6 +364,7 @@ const streamSeekableDirectFfmpeg = ({
 
     req?.once?.('aborted', handleClientClose);
     res.once('close', handleClientClose);
+    res.once('finish', handleClientClose);
 
     directUrlFf.stdout.once('data', (chunk) => {
         if (res.destroyed || res.writableEnded) {
@@ -469,12 +475,11 @@ const applyPassthroughResponseMetadata = (res, metadata) => {
     }
 };
 
-export const cleanupAudioProcesses = () => {
+export const cleanupAudioProcesses = async () => {
     logger.info('Cleaning up active audio processes...');
-    activeProcesses.forEach(proc => {
-        void terminateProcessTree(proc, 'SIGTERM');
-    });
+    const processes = Array.from(activeProcesses);
     activeProcesses.clear();
+    await Promise.allSettled(processes.map(proc => terminateProcessTree(proc, 'SIGTERM')));
 };
 
 
@@ -772,14 +777,34 @@ export const streamAudio = async (req, res) => {
 
         // Pipe axios stream to FFmpeg stdin
         axiosStream.data.pipe(directFf.stdin);
-        axiosStream.data.on('error', (err) => {
-            logger.error(`[${requestId}] Axios stream error: ${err.message}`);
-            void terminateProcessTree(directFf, 'SIGKILL');
-        });
 
         applyTranscodeResponseHeaders(res, { urlCached, mode: 'direct-pipe' });
 
         let directFirstByte = false;
+        let directPipeCleanupStarted = false;
+        const removeDirectPipeCleanupListeners = () => {
+            req.off?.('aborted', cleanupDirectPipe);
+            res.off('close', cleanupDirectPipe);
+            res.off('finish', cleanupDirectPipe);
+        };
+        const cleanupDirectPipe = () => {
+            if (directPipeCleanupStarted) return;
+            directPipeCleanupStarted = true;
+            removeDirectPipeCleanupListeners();
+            void terminateProcessTree(directFf, 'SIGTERM');
+            activeProcesses.delete(directFf);
+            try {
+                axiosStream.data?.destroy?.();
+            } catch (e) {
+                logger.warn(`[${requestId}] Failed to destroy direct stream response: ${e.message}`);
+            }
+        };
+
+        axiosStream.data.on('error', (err) => {
+            logger.error(`[${requestId}] Axios stream error: ${err.message}`);
+            cleanupDirectPipe();
+        });
+
         directFf.stdout.on('data', (chunk) => {
             if (!directFirstByte) {
                 const firstByteMs = Date.now() - perfStart;
@@ -798,6 +823,9 @@ export const streamAudio = async (req, res) => {
             if (err && err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
                 logger.error(`[${requestId}] Direct pipeline error: ${err.message}`);
             }
+            if (err) {
+                cleanupDirectPipe();
+            }
         });
 
         directFf.stderr.on('data', (data) => {
@@ -809,6 +837,7 @@ export const streamAudio = async (req, res) => {
         });
 
         directFf.on('close', (code) => {
+            removeDirectPipeCleanupListeners();
             activeProcesses.delete(directFf);
             endOperation('pendingStreams');
             if (PERF_LOG) {
@@ -816,18 +845,9 @@ export const streamAudio = async (req, res) => {
             }
         });
 
-        const cleanupDirectPipe = () => {
-            void terminateProcessTree(directFf, 'SIGTERM');
-            activeProcesses.delete(directFf);
-            try {
-                axiosStream.data?.destroy?.();
-            } catch (e) {
-                logger.warn(`[${requestId}] Failed to destroy direct stream response: ${e.message}`);
-            }
-        };
-
         req.once('aborted', cleanupDirectPipe);
         res.once('close', cleanupDirectPipe);
+        res.once('finish', cleanupDirectPipe);
 
         // Clean up axios stream on client disconnect handled above.
     } catch (error) {
@@ -934,9 +954,15 @@ const legacyStreamWithYtDlp = async (req, res, videoUrl, quality, requestId, per
     activeProcesses.add(ff);
 
     let cleanupStarted = false;
+    const removeLegacyCleanupListeners = () => {
+        req.off?.('aborted', cleanupStreams);
+        res.off('close', cleanupStreams);
+        res.off('finish', cleanupStreams);
+    };
     const cleanupStreams = () => {
         if (cleanupStarted) return;
         cleanupStarted = true;
+        removeLegacyCleanupListeners();
         clearStartupTimer();
         try {
             yt.stdout.unpipe(ff.stdin);
@@ -996,6 +1022,7 @@ const legacyStreamWithYtDlp = async (req, res, videoUrl, quality, requestId, per
     res.on('error', (error) => handlePipeError('response', error));
     req.once('aborted', cleanupStreams);
     res.once('close', cleanupStreams);
+    res.once('finish', cleanupStreams);
 
     if (isClientDisconnected(req, res)) {
         cleanupStreams();
@@ -1044,6 +1071,28 @@ const legacyStreamWithYtDlp = async (req, res, videoUrl, quality, requestId, per
 
     ff.stdout.pipe(res);
 
+    yt.on('error', (error) => {
+        activeProcesses.delete(yt);
+        if (!firstByteSent) {
+            logger.error(`[${requestId}] yt-dlp failed to start: ${error.message}`);
+            failBeforeFirstByte(502, 'Legacy yt-dlp failed to start', error.message);
+            return;
+        }
+        logger.warn(`[${requestId}] yt-dlp process error after audio started: ${error.message}`);
+        cleanupStreams();
+    });
+
+    ff.on('error', (error) => {
+        activeProcesses.delete(ff);
+        if (!firstByteSent) {
+            logger.error(`[${requestId}] ffmpeg failed to start: ${error.message}`);
+            failBeforeFirstByte(502, 'Legacy ffmpeg failed to start', error.message);
+            return;
+        }
+        logger.warn(`[${requestId}] ffmpeg process error after audio started: ${error.message}`);
+        cleanupStreams();
+    });
+
     yt.on('close', (code) => {
         activeProcesses.delete(yt);
         if (code !== 0 && !firstByteSent) {
@@ -1052,10 +1101,15 @@ const legacyStreamWithYtDlp = async (req, res, videoUrl, quality, requestId, per
             failBeforeFirstByte(502, 'Legacy yt-dlp failed before audio started', details);
             return;
         }
-        markEnd();
+        try {
+            if (!ff.stdin.destroyed && !ff.stdin.writableEnded) ff.stdin.end();
+        } catch (error) {
+            logger.warn(`[${requestId}] Failed to end legacy ffmpeg stdin after yt-dlp close: ${error.message}`);
+        }
     });
 
     ff.on('close', (code) => {
+        removeLegacyCleanupListeners();
         activeProcesses.delete(ff);
         try {
             yt.stdout.unpipe(ff.stdin);
@@ -1066,6 +1120,10 @@ const legacyStreamWithYtDlp = async (req, res, videoUrl, quality, requestId, per
             if (!ff.stdin.destroyed) ff.stdin.destroy();
         } catch (error) {
             logger.warn(`[${requestId}] Failed to destroy legacy ffmpeg stdin after close: ${error.message}`);
+        }
+        if (!cleanupStarted) {
+            void terminateProcessTree(yt, 'SIGTERM');
+            activeProcesses.delete(yt);
         }
         if (code !== 0 && !firstByteSent) {
             const details = ffError.trim() || `ffmpeg exited with code ${code}`;

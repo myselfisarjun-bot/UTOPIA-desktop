@@ -33,6 +33,10 @@ const resolveApiAuthToken = () => {
 const resolveApiBase = () => {
   if (import.meta.env?.VITE_API_BASE) return import.meta.env.VITE_API_BASE;
 
+  if (import.meta.env?.DEV) {
+    return 'http://127.0.0.1:5000/api/youtube';
+  }
+
   const origin = typeof window !== 'undefined' ? window.location?.origin || '' : '';
   const protocol = typeof window !== 'undefined' ? window.location?.protocol || '' : '';
 
